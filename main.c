@@ -993,6 +993,22 @@ int parse_args(int argc, char **argv)
             params.timeout = (f * 1000);
             if (*end == ':')
                 params.tcp_to_bytes_lim = strtof(end + 1, &end);
+            // Doctor Mobile: before upstream split -T/-W, -T took
+            // <s:p:c:b> (TCP timeout, TLS timeout, TLS timeout count,
+            // byte limit for both). Doctor Mobile apps and saved profiles
+            // still pass that form (e.g. -T 3:0:0:1). A third field can
+            // only be the old form, so map it onto the new parameters.
+            if (*end == ':') {
+                char *p = optarg;
+                strtof(p, &p);
+                params.tls_timeout = strtof(p + 1, &p) * 1000;
+                params.tls_to_count_lim = strtof(end + 1, &end);
+                params.tcp_to_bytes_lim = 0;
+                if (*end == ':') {
+                    params.tcp_to_bytes_lim = strtof(end + 1, &end);
+                }
+                params.tls_to_bytes_lim = params.tcp_to_bytes_lim;
+            }
             if (*end)
                 invalid = 1;
             break;

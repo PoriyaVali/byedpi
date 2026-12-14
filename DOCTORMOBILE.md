@@ -51,6 +51,23 @@ Trade-off: through byedpi a split hello always leaves one record per write, so
 the cores' `DM_MIRAGE_COALESCE=1` (single-write form) has no effect here - byedpi
 cannot tell one client write from two that it read together.
 
+## Upstream main 97bdf6b merged (17.3-dm4, 2026-12)
+upstream hufrea/byedpi has no release after v0.17.3, so this takes upstream main
+(97bdf6b): per-group bind address, `--rst`, CONNECT target from the request
+line, EMFILE handling, the 64-group bit-mask fix and the Windows build fix.
+
+- **`-T` was split upstream.** `-T` is now only `TCP_USER_TIMEOUT` (`<s[:b]>`)
+  and the TLS answer timeout moved to `-W <s:c:b>`. Doctor Mobile apps and
+  saved profiles pass the old `-T <s:p:c:b>` form (`-T 3:0:0:1`), which the new
+  parser rejects. A third field can only be the old form, so ours maps it:
+  `s` -> TCP timeout, `p` -> `-W` timeout, `c` -> `-W` count, `b` -> both byte
+  limits (exactly what the old code did). `-T s` and `-T s:b` follow upstream.
+- **`ssl_err` no longer fires on a FIN** (upstream f97c6a4). A server or DPI
+  that closes the connection without a TLS alert no longer advances an `-A
+  ssl_err` group; `torst` still catches resets. The `--dm` chain was measured
+  with the old behaviour: re-check it on a real Iranian network.
+- Android needs API 24+ (`getifaddrs`), which CI and the app already use.
+
 ## Build
 Pure C, `make`.
 - Linux / Android / router: `make CC=<target-gcc-or-ndk-clang>`
