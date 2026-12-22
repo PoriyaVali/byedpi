@@ -33,6 +33,13 @@ int change_tls_sni(const char *host, char *buffer, ssize_t bsize, ssize_t nn);
 
 bool is_tls_chello(const char *buffer, size_t bsize);
 
+// How many TLS records of one ClientHello are told apart at most.
+#define CHELLO_RECS 8
+
+int chello_records(const char *buffer, size_t n, long *ends, int max, bool *whole);
+
+const char *joined_chello(const char *buffer, size_t *n);
+
 int parse_tls(const char *buffer, size_t bsize, char **hs);
 
 bool is_http(const char *buffer, size_t bsize);

@@ -34,7 +34,18 @@ static int set_timeout(int fd, unsigned int s)
     }
     #else
     #ifdef _WIN32
-    unsigned int sec = s / 1e3;
+    // Doctor Mobile: 0 is "back to normal" here. This option is only
+    // documented to take seconds, or -1 for never, so go back to what the
+    // first socket had before it was changed.
+    static DWORD initial = 0;
+    static bool known = 0;
+    
+    if (!known) {
+        int len = sizeof(initial);
+        known = !getsockopt(fd, IPPROTO_TCP, 
+            TCP_MAXRT, (char *)&initial, &len);
+    }
+    DWORD sec = s ? (s + 999) / 1000 : initial;
     if (setsockopt(fd, IPPROTO_TCP,
             TCP_MAXRT, (char *)&sec, sizeof(sec))) {
         uniperror("setsockopt TCP_MAXRT");
@@ -192,6 +203,11 @@ int socket_mod(int fd)
     if (params.protect_path) {
         return protect(fd, params.protect_path);
     }
+    #ifdef __linux__
+    if (params.app_protect_path) {
+        app_protect(fd);
+    }
+    #endif
     return 0;
 }
 
@@ -200,6 +216,7 @@ static int reconnect(struct poolhd *pool, struct eval *val)
 {
     assert(val->flag == FLAG_CONN);
     struct eval *client = val->pair;
+    client->replayed = 1;
     
     if (client->sq_buff) {
         if (!client->buff) {
@@ -227,7 +244,9 @@ static bool check_host(
 {
     char *host = 0;
     int len;
-    if (!(len = parse_tls(buffer, n, &host))) {
+    size_t hn = n;
+    const char *hello = joined_chello(buffer, &hn);
+    if (!(len = parse_tls(hello, hn, &host))) {
         len = parse_http(buffer, n, &host, 0);
     }
     assert(len == 0 || host != 0);
@@ -256,20 +275,16 @@ static bool check_ip(
 }
 
 
-static bool check_proto_tcp(int proto, const char *buffer, ssize_t n)
+static int req_proto(const char *buffer, ssize_t n)
 {
-    if (!(proto & ~IS_IPV4)) {
-        return 1;
-    }
-    else if ((proto & IS_HTTP) && 
-            is_http(buffer, n)) {
-        return 1;
-    }
-    else if ((proto & IS_HTTPS) && 
-            is_tls_chello(buffer, n)) {
-        return 1;
-    }
-    return 0;
+    return is_tls_chello(buffer, n) ? IS_HTTPS 
+        : (is_http(buffer, n) ? IS_HTTP : 0);
+}
+
+
+static bool check_proto_tcp(int proto, int req)
+{
+    return !(proto & ~IS_IPV4) || (proto & req);
 }
 
 
@@ -303,6 +318,28 @@ static bool check_l34(struct desync_params *dp, int st, const union sockaddr_u *
 static bool check_round(const int *nr, int r)
 {
     return (!nr[1] && r <= 1) || (r >= nr[0] && r <= nr[1]);
+}
+
+
+/*
+ * Doctor Mobile: whether a group is meant for the request this client sent.
+ * "-K t" groups are for a TLS hello only; moving a Shadowsocks or plain
+ * WebSocket node on to them left it without any group, and every connection
+ * to its address was dropped until the cache entry expired.
+ */
+static bool group_fits(struct desync_params *dp, 
+        const struct eval *client, const union sockaddr_u *dst)
+{
+    if (!check_l34(dp, SOCK_STREAM, dst)) {
+        return 0;
+    }
+    if (!client->recv_count) {
+        return 1;
+    }
+    const struct buffer *req = client->sq_buff;
+    
+    return (!dp->proto || check_proto_tcp(dp->proto, client->req_proto))
+        && (!dp->hosts || !req || check_host(dp->hosts, req->data, req->lock));
 }
 
 
@@ -366,6 +403,9 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_aliv
         if (!(dp->bit & lav->dp_mask)
                 && (!dp->detect || (dp->detect & type))
                 && (!(dp->auto_level & AUTO_ONRECONN) || can_reconn)) {
+            if (!group_fits(dp, lav, &val->addr)) {
+                continue;
+            }
             next = dp;
             break;
         }
@@ -401,9 +441,23 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_aliv
 }
 
 
-static int on_torst(struct poolhd *pool, struct eval *val)
+/*
+ * Doctor Mobile: only the requests a group touches can fail because of it.
+ * Once the server has answered a later one the group did its work, and a
+ * reset is how servers, the NAT of a carrier and lost networks end old
+ * connections. Counting those moved an address off a strategy that works,
+ * one group per closed connection, on to ones that do not.
+ */
+static bool has_worked(const struct eval *remote)
 {
-    if (on_trigger(DETECT_TORST, pool, val, 1) == 0) {
+    int last = remote->pair->dp->rounds[1];
+    return (int )remote->round_count > (last > 1 ? last : 1);
+}
+
+
+static int on_torst(struct poolhd *pool, struct eval *val, bool blame)
+{
+    if (blame && on_trigger(DETECT_TORST, pool, val, 1) == 0) {
         return 0;
     }
     struct linger l = { .l_onoff = 1 };
@@ -417,7 +471,7 @@ static int on_torst(struct poolhd *pool, struct eval *val)
 
 int on_timeout(struct poolhd *pool, struct eval *val) {
     if (++val->to_count >= params.tls_to_count_lim) {
-        return on_torst(pool, val);
+        return on_torst(pool, val, 1);
     }
     set_timer(pool, val, params.tls_timeout, TV_TIMEOUT);
     return 0;
@@ -426,7 +480,32 @@ int on_timeout(struct poolhd *pool, struct eval *val) {
 
 int on_connerr(struct poolhd *pool, struct eval *val)
 {
-    return on_trigger(DETECT_CONNECT, pool, val, 1);
+    // Doctor Mobile: without a group that asks for it (-A conn), a failed
+    // connect says nothing about any group. Counting it as "all have failed"
+    // forgot what was learned for the address whenever the network was away.
+    struct desync_params *dp = params.dp;
+    while (dp && !(dp->detect & DETECT_CONNECT)) {
+        dp = dp->next;
+    }
+    return dp ? on_trigger(DETECT_CONNECT, pool, val, 1) : -1;
+}
+
+
+/*
+ * Doctor Mobile: the server, or someone in its name, closed the connection
+ * without one byte in answer to a ClientHello. Nothing has reached the
+ * client, so the next group can still take over unseen.
+ *
+ * upstream f97c6a4 dropped this together with the case of the client closing
+ * first, which only means that it gave up and must not count.
+ */
+static int on_fin(struct poolhd *pool, struct eval *val)
+{
+    if (val->flag != FLAG_CONN || val->recv_count
+            || !val->pair->mark || !val->pair->sq_buff) {
+        return -1;
+    }
+    return on_trigger(DETECT_TLS_ERR, pool, val, 1);
 }
 
 
@@ -436,7 +515,7 @@ static int on_response(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = params.dp;
     
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
     
     val->pair->dp_mask |= val->pair->dp->bit;
     
@@ -523,7 +602,9 @@ static void save_hostname(struct eval *client, const char *buffer, ssize_t n)
         return;
     }
     char *host = 0;
-    int len = parse_tls(buffer, n, &host);
+    size_t hn = n;
+    const char *hello = joined_chello(buffer, &hn);
+    int len = parse_tls(hello, hn, &host);
     if (!len) {
         if (!(len = parse_http(buffer, n, &host, 0))) {
             return;
@@ -545,6 +626,7 @@ static struct desync_params *find_dp(struct eval *client,
         n = client->buff->lock;
     }
     struct desync_params *dp = client->dp, *init_dp = dp;
+    int req = buff ? req_proto(buff, n) : 0;
     
     for (; ; dp = dp->next) {
         if (!dp) dp = params.dp;
@@ -554,13 +636,32 @@ static struct desync_params *find_dp(struct eval *client,
         if (!(dp->bit & client->dp_mask) 
                 && (dp == init_dp || !dp->detect || (client->detect & dp->detect))
                 && (check_l34(dp, SOCK_STREAM, dst))
-                && (!dp->proto || !buff || check_proto_tcp(dp->proto, buff, n))
+                && (!dp->proto || !buff || check_proto_tcp(dp->proto, req))
                 && (!dp->hosts || !buff || check_host(dp->hosts, buff, n))) {
             return dp;
         }
         client->dp_mask |= dp->bit;
     }
     return 0;
+}
+
+
+/*
+ * Doctor Mobile: what was learned for an address may not cover this request -
+ * another protocol on the same port. That is no reason to drop it: start from
+ * the first group, as for an address nothing is known about.
+ */
+static struct desync_params *pick_dp(struct eval *client, 
+        const char *buff, ssize_t n, const union sockaddr_u *dst)
+{
+    struct desync_params *dp = find_dp(client, buff, n, dst);
+    if (!dp && !client->replayed) {
+        client->dp_mask = 0;
+        client->detect = 0;
+        client->dp = params.dp;
+        dp = find_dp(client, buff, n, dst);
+    }
+    return dp;
 }
 
 
@@ -588,7 +689,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
             val->dp = e->dp;
         }
     }
-    struct desync_params *dp = find_dp(val, 0, 0, dst);
+    struct desync_params *dp = pick_dp(val, 0, 0, dst);
     if (!dp) {
         LOG(LOG_E, "drop connection (addr=%s)\n", straddr(*dst).s);
         return -1;
@@ -635,19 +736,20 @@ int connect_hook(struct poolhd *pool, struct eval *val,
 
 static int setup_conn(struct eval *client, const char *buffer, ssize_t n)
 {
-    struct desync_params *dp = find_dp(client, buffer, n, &client->pair->addr);
+    struct desync_params *dp = pick_dp(client, buffer, n, &client->pair->addr);
     if (!dp) {
         LOG(LOG_E, "drop connection\n");
         return -1;
     }
     save_hostname(client, buffer, n);
-    client->mark = is_tls_chello(buffer, n);
+    client->req_proto = req_proto(buffer, n);
+    client->mark = client->req_proto == IS_HTTPS;
     client->dp = dp;
     dp->calls++;
     
-    if (params.timeout 
-            && set_timeout(client->pair->fd, params.timeout)) {
-        return -1;
+    if (params.timeout) {
+        // without it the connection only takes longer to fail
+        set_timeout(client->pair->fd, params.timeout);
     }
     if (pre_desync(client->pair->fd, client->dp)) {
         return -1;
@@ -674,7 +776,7 @@ static int handle_err(struct poolhd *pool, struct eval *val, int e)
         case ETIMEDOUT: 
         case EHOSTUNREACH:
             if (val->flag == FLAG_CONN)
-                return on_torst(pool, val);
+                return on_torst(pool, val, !has_worked(val));
     }
     return -1;
 }
@@ -724,10 +826,13 @@ ssize_t tcp_send_hook(struct poolhd *pool,
 ssize_t tcp_recv_hook(struct poolhd *pool, 
         struct eval *val, struct buffer *buff)
 {
-    ssize_t n = recv(val->fd, buff->data, buff->size, 0);
+    // what is held of a request already (on_tunnel), 0 for all else
+    char *data = buff->data + buff->lock;
+    
+    ssize_t n = recv(val->fd, data, buff->size - buff->lock, 0);
     if (n < 1) {
         if (!n) {
-            return -1;
+            return on_fin(pool, val);
         }
         if (get_e() == EAGAIN) {
             return 0;
@@ -736,7 +841,7 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
     }
     val->recv_count += n;
     
-    if (val->round_sent == 0) {
+    if (val->round_sent == 0 && !buff->lock) {
         val->round_count++;
         if (val->pair) {
             val->pair->round_sent = 0;
@@ -785,7 +890,7 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
             free_first_req(pool, val);
         }
         else {
-            memcpy(val->sq_buff->data + val->sq_buff->lock - n, buff->data, n);
+            memcpy(val->sq_buff->data + val->sq_buff->lock - n, data, n);
         }
     }
     return n;
@@ -822,10 +927,23 @@ ssize_t udp_hook(struct eval *val,
 #ifdef __linux__
 static int protect(int conn_fd, const char *path)
 {
-    struct sockaddr_un sa;
-    sa.sun_family = AF_UNIX;
-    strcpy(sa.sun_path, path);
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    size_t len = strlen(path);
     
+    if (!len || len >= sizeof(sa.sun_path)) {
+        LOG(LOG_E, "protect path: bad length\n");
+        return -1;
+    }
+    memcpy(sa.sun_path, path, len);
+    socklen_t sa_len = sizeof(sa);
+    
+    // Doctor Mobile: "@name" is a socket without a file (abstract), what
+    // Android's LocalServerSocket listens on. Its name is as long as the
+    // address says, so nothing may follow it.
+    if (*path == '@') {
+        *sa.sun_path = 0;
+        sa_len = offsetof(struct sockaddr_un, sun_path) + len;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         uniperror("socket");  
@@ -835,7 +953,7 @@ static int protect(int conn_fd, const char *path)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     
-    int err = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    int err = connect(fd, (struct sockaddr *)&sa, sa_len);
     if (err) {
         uniperror("connect");
         close(fd);
@@ -868,6 +986,33 @@ static int protect(int conn_fd, const char *path)
         return -1;
     }
     close(fd);
-    return 0;
+    return *buf != 0;
+}
+
+
+/*
+ * Doctor Mobile: the app that starts us names a socket (BYEDPI_PROTECT_PATH)
+ * where it keeps our connections out of its own VPN. That is a second line of
+ * defence, the app is excluded from the VPN as well, so without an answer the
+ * connection is made all the same. The loop waits while the app answers: when
+ * it does not, leave it alone for a while.
+ */
+static void app_protect(int fd)
+{
+    static time_t retry_at = 0;
+    time_t now = time(0);
+    
+    if (now < retry_at && retry_at - now <= APP_PROTECT_RETRY) {
+        return;
+    }
+    retry_at = 0;
+    
+    int e = protect(fd, params.app_protect_path);
+    if (e) {
+        LOG(LOG_E, "not protected: %s\n", e < 0 ? "no answer" : "refused");
+    }
+    if (e < 0) {
+        retry_at = now + APP_PROTECT_RETRY;
+    }
 }
 #endif

@@ -174,6 +174,7 @@ struct params {
     int need_free_n;
     
     const char *protect_path;
+    const char *app_protect_path;
     bool daemonize;
     const char *pid_file;
     int pid_fd;

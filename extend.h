@@ -27,7 +27,11 @@ int on_connerr(struct poolhd *pool, struct eval *val);
 int on_timeout(struct poolhd *pool, struct eval *val);
 
 #ifdef __linux__
+#define APP_PROTECT_RETRY 5
+
 static int protect(int conn_fd, const char *path);
+
+static void app_protect(int fd);
 #else
 #define protect(fd, path) 0
 #endif

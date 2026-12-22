@@ -40,6 +40,9 @@ jobs:
             mv ciadpi "mirage-${{ matrix.name }}"
           fi
           ls -la mirage-${{ matrix.name }}*
+      - name: Test
+        if: matrix.name == 'linux-amd64'
+        run: CIADPI=$PWD/mirage-linux-amd64 python3 tests/test_dm.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: mirage-${{ matrix.name }}

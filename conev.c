@@ -1,10 +1,19 @@
 #include "conev.h"
 
+#ifdef _WIN32
+    #include <windows.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #include <assert.h>
 #include "error.h"
+
+
+#ifdef NOEPOLL
+// left out of the next poll() until mod_etype() asks for something again
+#define POLL_MUTED(p) ((int )(p).fd == -1)
+#endif
 
 
 struct poolhd *init_pool(int count)
@@ -57,6 +66,7 @@ struct eval *add_event(struct poolhd *pool, evcb_t cb,
     val->mod_iter = pool->iters;
     val->fd = fd;
     val->index = pool->count;
+    val->etype = e;
     val->cb = cb;
 
     #ifndef NOEPOLL
@@ -88,7 +98,8 @@ void del_event(struct poolhd *pool, struct eval *val)
         return;
     }
     #ifdef NOEPOLL
-    assert(val->fd == pool->pevents[val->index].fd);
+    assert(val->fd == (int )pool->pevents[val->index].fd
+        || POLL_MUTED(pool->pevents[val->index]));
     #else
     epoll_ctl(pool->efd, EPOLL_CTL_DEL, val->fd, 0);
     #endif
@@ -184,11 +195,24 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *type, int ms)
 }
 
 
+/*
+ * Doctor Mobile: type 0 is a socket whose data nobody can take yet. Hang-ups
+ * and errors are reported even then, and level-triggered they came back at
+ * once for as long as the other side did not read: a paused download whose
+ * server reset the connection kept a core at 100%. Edge-triggered they come
+ * once, and asking for POLLIN or POLLOUT again brings them back. Setting the
+ * same type again would bring them back too, so that does nothing.
+ */
 int mod_etype(struct poolhd *pool, struct eval *val, int type)
 {
     assert(val->fd > 0);
+    if (val->etype == type) {
+        return 0;
+    }
+    val->etype = type;
     struct epoll_event ev = {
-        .events = _POLLDEF | type, .data = {val}
+        .events = _POLLDEF | (type ? (uint32_t )type : (uint32_t )EPOLLET), 
+        .data = {val}
     };
     return epoll_ctl(pool->efd, EPOLL_CTL_MOD, val->fd, &ev);
 }
@@ -208,7 +232,7 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *typel, int ms)
             pool->iters++;
         }
         short type = pool->pevents[i].revents;
-        if (!type) {
+        if (!type || POLL_MUTED(pool->pevents[i])) {
             continue;
         }
         struct eval *val = pool->links[i];
@@ -217,6 +241,10 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *typel, int ms)
             continue;
         }
         pool->pevents[i].revents = 0;
+        if (pool->pevents[i].events == _POLLDEF) {
+            // nothing was asked for: a hang-up or an error, reported once
+            pool->pevents[i].fd = -1;
+        }
         *offs = i - 1;
         *typel = type;
         return val;
@@ -226,22 +254,40 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *typel, int ms)
 
 int mod_etype(struct poolhd *pool, struct eval *val, int type)
 {
-   assert(val->index >= 0 && val->index < pool->count);
-   pool->pevents[val->index].events = _POLLDEF | type;
-   return 0;
+    assert(val->fd > 0 && val->index >= 0 && val->index < pool->count);
+    if (val->etype == type) {
+        return 0;
+    }
+    val->etype = type;
+    struct pollfd *pfd = &(pool->pevents[val->index]);
+    
+    pfd->fd = val->fd;
+    pfd->events = _POLLDEF | type;
+    return 0;
 }
 #endif
 
-static long time_ms(void)
+/*
+ * Doctor Mobile: 64 bits everywhere. A long has 32 on Windows, where the
+ * conversion from double made this one constant - no timer ever fired while
+ * other connections had traffic - and on 32-bit phones and routers, where it
+ * stopped after 24 days of uptime.
+ */
+static int64_t time_ms(void)
 {
     #ifndef _WIN32
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + (t.tv_nsec / 1e6);
+    return (int64_t )t.tv_sec * 1000 + t.tv_nsec / 1000000;
     #else
-    FILETIME st;
-    GetSystemTimeAsFileTime(&st);
-    return (((((uint64_t)st.dwHighDateTime) << 32) | st.dwLowDateTime) / 1e4);
+    static LARGE_INTEGER hz = { 0 };
+    LARGE_INTEGER t;
+    if (!hz.QuadPart) {
+        QueryPerformanceFrequency(&hz);
+    }
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / hz.QuadPart * 1000 
+        + t.QuadPart % hz.QuadPart * 1000 / hz.QuadPart;
     #endif
 }
 
@@ -249,7 +295,12 @@ static long time_ms(void)
 void set_timer(struct poolhd *pool, struct eval *val, long ms, short type)
 {
     if (val->tv_ms) {
-        return;
+        // Doctor Mobile: the rest of a request must not wait behind the
+        // timeout of its answer, which is set again once all of it is sent
+        if (type != TV_DELAY || val->tv_type == TV_DELAY) {
+            return;
+        }
+        remove_timer(pool, val);
     }
     struct eval *next = 0, *prev = pool->tv_end;
     val->tv_ms = time_ms() + ms;
@@ -304,9 +355,9 @@ struct eval *next_event_tv(struct poolhd *pool, int *offs, int *type)
     }
     struct eval *val = 0;
     
-    int ms = pool->tv_start->tv_ms - time_ms();
+    int64_t ms = pool->tv_start->tv_ms - time_ms();
     if (ms > 0) {
-        val = next_event(pool, offs, type, ms);
+        val = next_event(pool, offs, type, ms < INT_MAX ? ms : INT_MAX);
     }
     else *type = POLLTIMEOUT;
     

@@ -56,6 +56,7 @@ typedef int (*evcb_t)(struct poolhd *, struct eval *, int);
 
 #define TV_DELAY 1
 #define TV_TIMEOUT 2
+#define TV_CHELLO 3
 
 struct buffer {
     size_t size;
@@ -68,11 +69,12 @@ struct buffer {
 struct eval {
     int fd;    
     int index;
+    int etype; // what is asked for, see mod_etype()
     unsigned long long mod_iter;
     evcb_t cb;
     
     short tv_type;
-    long tv_ms;
+    int64_t tv_ms;
     struct eval *tv_next, *tv_prev;
     
     evcb_t after_conn_cb;
@@ -80,6 +82,7 @@ struct eval {
     
     struct eval *pair;
     struct buffer *buff, *sq_buff;
+    bool held; // buff has the first records of a ClientHello, the rest is awaited
     int flag;
     union sockaddr_u addr;
     char *host;
@@ -92,6 +95,8 @@ struct eval {
     struct desync_params *dp;
     uint64_t dp_mask;
     int detect;
+    bool replayed; // the first request went out more than once
+    int req_proto; // IS_HTTPS, IS_HTTP or 0: what the first request is
     bool mark; //
     int to_count; 
     

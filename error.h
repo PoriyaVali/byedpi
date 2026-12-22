@@ -52,6 +52,18 @@ static int unie(int e)
             return ECONNREFUSED;
         case WSAECONNRESET:
             return ECONNRESET;
+        // Doctor Mobile: how Windows ends an established connection whose
+        // data nobody acknowledges - a ClientHello dropped in silence
+        case WSAECONNABORTED:
+            return ETIMEDOUT;
+        case WSAEMFILE:
+            return EMFILE;
+        case WSAENOBUFS:
+            return ENOBUFS;
+        case WSAEINVAL:
+            return EINVAL;
+        case WSAENOTSOCK:
+            return ENOTSOCK;
     }
     #endif
     return e;

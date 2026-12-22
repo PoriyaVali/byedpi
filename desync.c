@@ -517,52 +517,10 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
 }
 
 
-
 /*
- * Doctor Mobile: a ClientHello the client already cut into several TLS
- * records - Mirage, in our sing-box (common/tlsfragment) and mihomo
- * (component/mirage) - each record in its own write.
- *
- * Fills ends[] with where each complete handshake record ends and returns
- * how many there are, or 0 when buffer does not start with a ClientHello
- * split across more than one record. *whole is set when the records seen
- * hold the entire handshake message.
- */
-static int chello_records(const char *buffer, ssize_t n,
-        long *ends, int max, bool *whole)
-{
-    *whole = 0;
-    if (!is_tls_chello(buffer, n) || n < 9) {
-        return 0;
-    }
-    long need = 4 + (((uint8_t )buffer[6] << 16)
-        | ((uint8_t )buffer[7] << 8) | (uint8_t )buffer[8]);
-    if (ANTOHS(buffer, 3) >= need) {
-        return 0;
-    }
-    long pos = 0, got = 0;
-    int k = 0;
-    while (k < max && pos + 5 <= n
-            && buffer[pos] == 0x16 && buffer[pos + 1] == 0x03) {
-        long len = ANTOHS(buffer, pos + 3);
-        if (pos + 5 + len > n) {
-            break;
-        }
-        pos += 5 + len;
-        got += len;
-        ends[k++] = pos;
-        if (got >= need) {
-            *whole = 1;
-            break;
-        }
-    }
-    return k > 1 ? k : 0;
-}
-
-
-/*
- * Joins the first k records into one, so that every SNI-relative position
- * and --tlsrec work on the ClientHello as if it had arrived whole. Only the
+ * Doctor Mobile: joins the first k records of a ClientHello the client cut
+ * into several (see chello_records) into one, so that every SNI-relative
+ * position and --tlsrec work on it as if it had arrived whole. Only the
  * record framing changes; the handshake message is untouched.
  */
 static ssize_t merge_chello(char *buffer, ssize_t n, const long *ends, int k)
@@ -612,12 +570,15 @@ ssize_t desync(struct poolhd *pool,
      * Only when the merged record still fits a TLS record, and only for a
      * whole hello; a partial one is left as it is.
      */
-    long rec_ends[8];
+    long rec_ends[CHELLO_RECS];
     bool rec_whole = 0;
-    int recs = chello_records(buffer, *np, rec_ends, 8, &rec_whole);
+    int recs = chello_records(buffer, *np, rec_ends, CHELLO_RECS, &rec_whole);
     bool changes = dp.parts_n || dp.tlsrec_n || dp.tlsminor_set;
-    struct part rec_parts[7];
+    struct part rec_parts[CHELLO_RECS];
     
+    if (recs < 2) {
+        recs = 0;
+    }
     if (recs && changes) {
         if (!skip && rec_whole
                 && rec_ends[recs - 1] - 5 * recs <= 16384) {
@@ -767,15 +728,20 @@ ssize_t desync(struct poolhd *pool,
     // send all/rest
     if (lp < n) {
         LOG((lp ? LOG_S : LOG_L), "send: pos=%ld-%zd\n", lp, n);
-        if (send(sfd, buffer + lp, n - lp, 0) < 0) {
+        ssize_t s = send(sfd, buffer + lp, n - lp, 0);
+        if (s < 0) {
             if (get_e() == EAGAIN) {
                 return lp - offset;
             }
             uniperror("send");
             return -1;
         }
+        // Doctor Mobile: a full send buffer takes only a part. Reporting the
+        // rest as sent lost it: an upload longer than the buffer that the
+        // server had not answered yet arrived with holes.
+        lp += s;
     }
-    return n - offset;
+    return lp - offset;
 }
 
 
