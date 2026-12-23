@@ -338,6 +338,81 @@ bool is_tls_chello(const char *buffer, size_t bsize)
 }
 
 
+/*
+ * Doctor Mobile: the TLS records a ClientHello was cut into by the client -
+ * Mirage, in our sing-box (common/tlsfragment) and mihomo (component/mirage).
+ *
+ * Fills ends[] with where each complete record ends and returns how many
+ * there are, or 0 when buffer does not start with a ClientHello. *whole is
+ * set when they hold the entire handshake message.
+ *
+ * The length of the message is in its first four bytes. A first record of
+ * one to three bytes - shapes the adaptive Mirage does use - spreads them
+ * over two records, so they are collected across records.
+ */
+int chello_records(const char *buffer, size_t n,
+        long *ends, int max, bool *whole)
+{
+    *whole = 0;
+    if (!is_tls_chello(buffer, n)) {
+        return 0;
+    }
+    uint8_t head[4] = { 0 };
+    size_t pos = 0, got = 0;
+    int k = 0;
+    
+    while (k < max && pos + 5 <= n
+            && buffer[pos] == 0x16 && buffer[pos + 1] == 0x03) {
+        size_t len = (uint16_t )ANTOHS(buffer, pos + 3);
+        if (!len || pos + 5 + len > n) {
+            break;
+        }
+        for (size_t i = 0; i < len && got + i < sizeof(head); i++) {
+            head[got + i] = buffer[pos + 5 + i];
+        }
+        pos += 5 + len;
+        got += len;
+        ends[k++] = pos;
+        
+        if (got >= sizeof(head) && got - sizeof(head)
+                >= (((size_t )head[1] << 16) | (head[2] << 8) | head[3])) {
+            *whole = 1;
+            break;
+        }
+    }
+    return k;
+}
+
+
+/*
+ * The ClientHello in buffer as one record: buffer itself, or a joined copy
+ * when the client cut it. The copy lasts until the next call.
+ */
+const char *joined_chello(const char *buffer, size_t *n)
+{
+    static char joined[5 + 16384];
+    
+    long ends[CHELLO_RECS];
+    bool whole;
+    int k = chello_records(buffer, *n, ends, CHELLO_RECS, &whole);
+    
+    if (k < 2 || ends[k - 1] - 5 * (k - 1) > (long )sizeof(joined)) {
+        return buffer;
+    }
+    size_t w = ends[0];
+    memcpy(joined, buffer, w);
+    
+    for (int i = 1; i < k; i++) {
+        size_t len = ends[i] - ends[i - 1] - 5;
+        memcpy(joined + w, buffer + ends[i - 1] + 5, len);
+        w += len;
+    }
+    SHTONA(joined, 3, w - 5);
+    *n = w;
+    return joined;
+}
+
+
 int parse_tls(const char *buffer, size_t bsize, char **hs)
 {
     if (!is_tls_chello(buffer, bsize)) {
@@ -485,6 +560,11 @@ bool is_http_redirect(
 
 bool neq_tls_sid(const char *req, size_t qn, const char *resp, size_t sn)
 {
+    // Doctor Mobile: at these fixed offsets a hello cut into records (Mirage)
+    // has its random, not its session id. About one good answer in 64 was
+    // taken for a wrong one, and a really wrong one was hardly ever seen.
+    req = joined_chello(req, &qn);
+    
     if (qn < 75 || sn < 75) {
         return 0;
     }
@@ -495,6 +575,9 @@ bool neq_tls_sid(const char *req, size_t qn, const char *resp, size_t sn)
     uint8_t sid_len = req[43];
     size_t skip = 44 + sid_len + 3;
     
+    if (44u + sid_len > qn || 44u + sid_len > sn) {
+        return 0;
+    }
     if (!find_tls_ext_offset(0x2b, resp, sn, skip)) {
         return 0;
     }

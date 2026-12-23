@@ -1461,17 +1461,26 @@ int main(int argc, char **argv)
         }
     }
     
-    // Doctor Mobile: --dm expands to our measured winning auto-desync chain
-    // (real Irancell, 2026-08-05, best-first). byedpi tries each group, advances
-    // on reset/ssl-error/timeout, and caches the winning params per destination
-    // IP — so integrations can just run the core with `--dm` and get the best
-    // per-network behaviour with no magic args.
+    // Doctor Mobile: --dm is our measured auto-desync chain, so integrations
+    // can run the core without magic arguments. Best first: from inside Iran,
+    // in front of 17 of our nodes, 2026-09-25, two passes, it reached 17 and
+    // 17, median 0.28 s. The first version (fake, oob, tlsrec, split - with no
+    // plain start) reached 16 and 15, median 11.5 to 12 s. Keep it equal to
+    // the preset of the apps (ByeDpiArguments.kt, byedpi_arguments.dart):
+    // - plain first, most addresses need nothing;
+    // - the strategies are for a TLS hello only (-K t);
+    // - -u belongs to the group before it, so each one has its own;
+    // - the 3 s timeout ends with the first byte of an answer.
     static const char *DM_ARGS[] = {
-        "--fake", "1+s", "--ttl", "6", "--tlsrec", "1+s",
-        "-A", "torst,ssl_err", "--oob", "1+s", "--disorder", "1+s",
-        "-A", "torst,ssl_err", "--tlsrec", "1+s",
-        "-A", "torst,ssl_err", "--split", "1+s", "--disorder", "3+s",
-        "-T", "3", "-u", "3600",
+        "-A", "torst,ssl_err", "-K", "t",
+            "--split", "1+s", "--disorder", "3+s", "-u", "3600",
+        "-A", "torst,ssl_err", "-K", "t",
+            "--tlsrec", "1+s", "-u", "3600",
+        "-A", "torst,ssl_err", "-K", "t",
+            "--oob", "1+s", "--disorder", "1+s", "-u", "3600",
+        "-A", "torst,ssl_err", "-K", "t",
+            "--fake", "1+s", "--ttl", "6", "--tlsrec", "1+s", "-u", "3600",
+        "-T", "3:0:0:1",
     };
     int p_argc = argc;
     char **p_argv = argv;
@@ -1488,10 +1497,18 @@ int main(int argc, char **argv)
         break;
     }
     int status = parse_args(p_argc, p_argv);
+    // the options point at the arguments, not at this array
+    if (p_argv != argv) free(p_argv);
     if (status) {
         clear_params(cmd_line, argv);
         return status - 1;
     }
+    #ifdef __linux__
+    const char *app_path = getenv("BYEDPI_PROTECT_PATH");
+    if (app_path && *app_path) {
+        params.app_protect_path = app_path;
+    }
+    #endif
     LOG(LOG_S, "listen address: %s:%d\n", 
         straddr(params.laddr).s, ntohs(params.laddr.in.sin_port));
     

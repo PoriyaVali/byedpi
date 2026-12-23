@@ -46,7 +46,10 @@
 
 int server_fd, res_fds[RFD_COUNT];
 
+static volatile sig_atomic_t canceled = 0;
+
 static void on_cancel(int sig) {
+    canceled = 1;
     shutdown(server_fd, SHUT_RDWR);
 }
 
@@ -490,6 +493,7 @@ int create_conn(struct poolhd *pool,
     }
     if (bind(sfd, (struct sockaddr *)src, SA_SIZE(src)) < 0) {
         uniperror("bind");
+        close(sfd);
         return -1;
     }
     #ifdef __linux__
@@ -537,6 +541,7 @@ int create_conn(struct poolhd *pool,
     }
     if (mod_etype(pool, val, 0) < 0) {
         uniperror("mod_etype");
+        del_event(pool, pair);
         return -1;
     }
     val->pair = pair;
@@ -571,6 +576,7 @@ static int udp_associate(struct poolhd *pool,
     
     if (getsockname(val->fd, &addr.sa, &sz)) {
         uniperror("getsockname");
+        del_event(pool, pair);
         return -1;
     }
     addr.in.sin_port = 0;
@@ -660,11 +666,27 @@ static inline int transp_conn(struct poolhd *pool, struct eval *val)
 }
 #endif
 
+/*
+ * Doctor Mobile: accept() also reports what went wrong with the one
+ * connection it was about to return, or that the system is short of
+ * something for the moment. Any of those used to end the event loop, and
+ * with it every tunnel. Only a listening socket that is gone ends it now.
+ */
+static bool accept_is_over(int e)
+{
+    return canceled || e == EINVAL || e == EBADF || e == ENOTSOCK;
+}
+
+
 static int on_accept(struct poolhd *pool, struct eval *val, int et)
 {
     union sockaddr_u client;
     struct eval *rval;
+    int errors = 0;
     
+    if (et == POLLTIMEOUT) {
+        mod_etype(pool, val, POLLIN);
+    }
     while (1) {
         socklen_t len = sizeof(client);
         #ifdef __linux__
@@ -673,17 +695,26 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
         int c = accept(val->fd, &client.sa, &len);
         #endif
         if (c < 0) {
-            if (get_e() == EAGAIN ||
-                    get_e() == EINPROGRESS) {
+            int e = get_e();
+            if (e == EAGAIN || e == EINPROGRESS) {
                 break;
             }
             uniperror("accept");
-            if (get_e() == EMFILE
-                && accept_close(val->fd) > -1) {
-                    break;
+            if (accept_is_over(e)) {
+                pool->brk = 1;
+                return -1;
             }
-            pool->brk = 1;
-            return -1;
+            if (e == EMFILE && accept_close(val->fd) > -1) {
+                break;
+            }
+            if (e == EMFILE || e == ENFILE || e == ENOBUFS 
+                    || e == ENOMEM || ++errors >= 16) {
+                // it stays in the queue: try again in a moment
+                mod_etype(pool, val, 0);
+                set_timer(pool, val, 20, TV_DELAY);
+                break;
+            }
+            continue;
         }
         LOG(LOG_S, "accept: fd=%d, from=%s\n", c, straddr(client).s);
         #ifndef __linux__
@@ -723,6 +754,41 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
 }
 
 
+/*
+ * Doctor Mobile: Mirage cuts the ClientHello into TLS records, each in its
+ * own write, and about one hello in twelve was read before its last record
+ * was there. The group then worked on ten bytes without a name in them and
+ * the rest left untouched: a strategy that works for the address failed, and
+ * was given up. So the records read so far are kept until the message is
+ * complete, for a moment that only a client which never finishes it sees.
+ *
+ * Only whole records are waited for. A client that cuts inside a record is
+ * timing its own segments, and those are passed on as they come.
+ */
+#define CHELLO_WAIT 100
+
+static bool hold_chello(struct poolhd *pool,
+        struct eval *val, struct buffer *buff, ssize_t n)
+{
+    if (val->flag == FLAG_CONN || val->recv_count != n) {
+        return 0;
+    }
+    long ends[CHELLO_RECS];
+    bool whole;
+    int k = chello_records(buff->data, n, ends, CHELLO_RECS, &whole);
+    
+    if (!k || k == CHELLO_RECS || whole 
+            || ends[k - 1] != n || n >= (ssize_t )buff->size) {
+        return 0;
+    }
+    LOG(LOG_S, "waiting for the rest of a ClientHello (%zd)\n", n);
+    buff->lock = n;
+    val->held = 1;
+    set_timer(pool, val, CHELLO_WAIT, TV_CHELLO);
+    return 1;
+}
+
+
 int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
 {
     ssize_t n = 0;
@@ -734,20 +800,30 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
             val->to_count, val->fd, straddr(val->addr).s);
         return on_timeout(pool, val);
     }
-    if (etype & POLLOUT || etype == POLLTIMEOUT) {
+    bool give_up = etype == POLLTIMEOUT && val->tv_type == TV_CHELLO;
+    
+    if ((etype & POLLOUT || etype == POLLTIMEOUT) && !give_up) {
         LOG(LOG_L, "pollout (fd=%d)\n", val->fd);
         val = pair;
         pair = val->pair;
     }
-    if (val->buff) {
+    if (val->buff && !val->held) {
         n = val->buff->lock - val->buff->offset;
         
         ssize_t sn = tcp_send_hook(pool, pair, val->buff, &val->buff->lock, &wait);
         if (sn < 0) {
             return -1;
         }
+        if (val->pair != pair) {
+            return 0; // sent again through a new connection
+        }
         if (sn < n || wait) {
             val->buff->offset += sn;
+            if (mod_etype(pool, val, 0) ||
+                    mod_etype(pool, pair, !wait ? POLLOUT : 0)) {
+                uniperror("mod_etype");
+                return -1;
+            }
             return 0;
         }
         buff_push(pool, val->buff);
@@ -759,19 +835,44 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
             return -1;
         }
     }
-    struct buffer *buff = buff_pop(pool, params.bfsize);
+    struct buffer *buff = val->buff;
     if (!buff) {
-        return -1;
+        if (!(buff = buff_pop(pool, params.bfsize))) {
+            return -1;
+        }
+        val->buff = buff;
     }
-    val->buff = buff;
     do {
-        n = tcp_recv_hook(pool, val, buff);
-        if (n == 0) break;
-        if (n < 0 ) return -1;
+        n = 0;
+        if (!give_up) {
+            n = tcp_recv_hook(pool, val, buff);
+            if (n < 0 ) return -1;
+            if (n == 0 && val->held) {
+                set_timer(pool, val, CHELLO_WAIT, TV_CHELLO);
+                return 0;
+            }
+            if (n == 0) break;
+        }
+        n += buff->lock;
+        if (!give_up && hold_chello(pool, val, buff, n)) {
+            return 0;
+        }
+        if (val->held) {
+            remove_timer(pool, val);
+            val->held = 0;
+        }
+        buff->lock = 0;
+        give_up = 0;
         
         ssize_t sn = tcp_send_hook(pool, pair, buff, &n, &wait);
         if (sn < 0) {
             return -1;
+        }
+        if (val->pair != pair) {
+            // Doctor Mobile: reset while the client was still sending, and
+            // already started again with all of it. The connection used here
+            // is closed; polling it stopped the whole program.
+            return 0;
         }
         if (sn < n || wait) {
             if (sn < n) {
@@ -1117,7 +1218,9 @@ int listen_socket(const union sockaddr_u *srv)
         close(srvfd);
         return -1;
     }
-    if (listen(srvfd, 10)) {
+    // Doctor Mobile: was 10. While one connection keeps the loop busy, the
+    // eleventh client of a page load waited a second for its next SYN
+    if (listen(srvfd, SOMAXCONN)) {
         uniperror("listen");
         close(srvfd);
         return -1;

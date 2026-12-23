@@ -26,6 +26,78 @@ Also strong: `--oob 1+s --disorder 1+s`, and byedpi's native **auto** mode
 (`-A torst,ssl_err ...`) which detects a reset and rotates desync params,
 caching the working one per destination IP — a self-tuning default.
 
+### The preset in use: `--dm` (2026-09-25)
+
+The apps run a chain measured from inside Iran on 2026-09-25, in front of 17 of
+our own nodes, two passes: 17 and 17 reached, median 0.28 s. The first `--dm`
+chain (fake, oob, tlsrec, split, with no plain start and `-u` only on the last
+group) reached 16 and 15, median 11.5 to 12 s. `--dm` now stands for the chain
+of the apps:
+
+```
+-A torst,ssl_err -K t --split 1+s --disorder 3+s -u 3600
+-A torst,ssl_err -K t --tlsrec 1+s -u 3600
+-A torst,ssl_err -K t --oob 1+s --disorder 1+s -u 3600
+-A torst,ssl_err -K t --fake 1+s --ttl 6 --tlsrec 1+s -u 3600
+-T 3:0:0:1
+```
+
+The apps pass it in full (`ByeDpiArguments.kt`, `byedpi_arguments.dart`), so
+they work with any build. Change all three together.
+
+## Unreleased: fixes on top of 17.3-dm4 (2026-12-22)
+
+Each was reproduced on a loopback with the 17.3-dm4 source first, and has a
+test in `tests/test_dm.py`. None of this has been on a phone, a Windows
+machine or a carrier in Iran yet.
+
+**Stops and stalls**
+- The program ended (`assert` in `mod_etype`) when the server reset a
+  connection while the client was still sending its first request.
+- One failed `accept()` other than "too many files" ended the program, and all
+  connections with it.
+- A client that paused its download, whose server then reset the connection,
+  kept a CPU core at 100% until it read on.
+- On Windows the clock was one constant, so no timer fired while any other
+  connection had traffic: the `fake` group hung during a download. On 32-bit
+  phones and routers the clock broke after 24 days of uptime.
+- The listen queue held 10 connections. The rest of a burst waited a second.
+
+**Data**
+- An upload longer than the send buffer, before the server's first answer,
+  lost what did not fit (upstream has this too).
+
+**Learning** - the cache is per address and port, for an hour
+- A reset at the end of a connection that had worked moved the address one
+  group further. Six such connections went through groups 0 1 2 3 4 0. Now only
+  the rounds a group touches can count against it.
+- The `-K t` groups took over for nodes that are not TLS (Shadowsocks,
+  WebSocket on port 80). They had no group left then, and every connection was
+  dropped until the entry expired.
+- A refused connect erased what was learned for the address.
+- A server that closes without any answer to a ClientHello counts for `ssl_err`
+  again. Upstream f97c6a4 dropped that; the client closing first, the case it
+  was about, still does not count.
+
+**Mirage**
+- Shapes with 1 or 2 bytes in the first record, both used by the adaptive
+  mode, passed every group unchanged.
+- 7 to 9 of 100 hellos were read before their last record was there, and the
+  group did nothing for them. The records are now kept until the hello is
+  complete, for 100 ms at most. A cut inside a record is still passed on at
+  once.
+- The session id check of `ssl_err` read the wrong bytes of a cut hello: about
+  one good answer in 64 was called bad.
+
+**Apps**
+- `BYEDPI_PROTECT_PATH`, which the Android app sets, is read now: every
+  connection to a server is offered to the app's socket (`@name` is an abstract
+  one). If the app does not answer, the connection is made all the same.
+- On Windows `TCP_MAXRT` goes back to the value the system had, not to 0.
+
+Run the tests with `make && python3 tests/test_dm.py` (Linux, Python 3.9+, no
+packages, 8 s). `CIADPI=<path>` tests another build.
+
 ## Mirage-shaped ClientHellos (17.3-dm3)
 Our sing-box and mihomo can cut the ClientHello into TLS records themselves
 ("Mirage": a 10-byte first record ending before the SNI, then the rest, each in
@@ -64,8 +136,8 @@ line, EMFILE handling, the 64-group bit-mask fix and the Windows build fix.
   limits (exactly what the old code did). `-T s` and `-T s:b` follow upstream.
 - **`ssl_err` no longer fires on a FIN** (upstream f97c6a4). A server or DPI
   that closes the connection without a TLS alert no longer advances an `-A
-  ssl_err` group; `torst` still catches resets. The `--dm` chain was measured
-  with the old behaviour: re-check it on a real Iranian network.
+  ssl_err` group; `torst` still catches resets. Changed back for the server's
+  side after dm4, see "Unreleased" above.
 - Android needs API 24+ (`getifaddrs`), which CI and the app already use.
 
 ## Build
