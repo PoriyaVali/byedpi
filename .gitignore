@@ -7,3 +7,4 @@ compile_flags.txt
 *.exe
 libbyedpi*.so
 mirage-*
+__pycache__/
